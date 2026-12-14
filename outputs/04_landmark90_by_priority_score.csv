@@ -1,0 +1,7 @@
+priority_score,accounts,adopted_any,adoption_rate_any,avg_active_months_4_12,ci_any_low,ci_any_high,small_cell_flag
+0,6,1.0,0.1667,8.33,0.0301,0.5635,True
+1,386,53.0,0.1373,9.0,0.1065,0.1752,False
+2,3117,331.0,0.1062,9.19,0.0959,0.1175,False
+3,684,200.0,0.2924,9.26,0.2595,0.3276,False
+4,10,2.0,0.2,9.7,0.0567,0.5098,True
+5,96,30.0,0.3125,9.68,0.2285,0.4109,False

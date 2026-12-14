@@ -1,0 +1,13 @@
+data/raw/*.csv
+*.duckdb
+*.duckdb.wal
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+
+# Agent scaffolding (kept locally on disk; excluded from public portfolio repo)
+AGENTS.md
+HANDOFF.md
+ANTIGRAVITY_PROMPT.md
+README-plan.md
+TASKS.md

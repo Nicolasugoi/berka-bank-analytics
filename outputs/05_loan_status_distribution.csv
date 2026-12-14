@@ -1,0 +1,5 @@
+loan_status,status_label,loans,share,total_loans,ci_share_low,ci_share_high
+A,A: Finished OK,203,0.2977,682,0.2645,0.333
+B,B: Finished unpaid,31,0.0455,682,0.0322,0.0638
+C,C: Running OK,403,0.5909,682,0.5536,0.6272
+D,D: Running in debt,45,0.066,682,0.0497,0.0872

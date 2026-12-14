@@ -1,0 +1,2 @@
+total_loans,finished_ok_a,finished_unpaid_b,running_ok_c,running_in_debt_d,running_loans_excluded,finished_loans,bad_rate_finished_loans,trouble_bd_share_all_loans,ci_bad_rate_low,ci_bad_rate_high,trouble_bd_loans,ci_bd_low,ci_bd_high
+682,203,31,403,45,448,234,0.1325,0.1114,0.0949,0.1819,76,0.09,0.1373

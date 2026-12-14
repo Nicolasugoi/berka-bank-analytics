@@ -1,0 +1,4 @@
+breadth_90d_bucket,accounts,adopted_any,adoption_rate_any,adopted_loan,adoption_rate_loan,adopted_card,adoption_rate_card,avg_active_months_4_12,ci_any_low,ci_any_high,ci_loan_low,ci_loan_high,ci_card_low,ci_card_high,small_cell_flag
+1,283,23.0,0.0813,15.0,0.053,8.0,0.0283,8.96,0.0548,0.119,0.0324,0.0856,0.0144,0.0548,False
+2,3361,398.0,0.1184,238.0,0.0708,177.0,0.0527,9.2,0.1079,0.1298,0.0626,0.08,0.0456,0.0607,False
+3_plus,655,196.0,0.2992,155.0,0.2366,57.0,0.087,9.27,0.2654,0.3354,0.2057,0.2707,0.0678,0.1111,False

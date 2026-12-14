@@ -1,0 +1,5 @@
+waterfall_stage,accounts,share_of_total,total_accounts_check
+1_left_truncated,4,0.0009,4500.0
+2_right_censored_455d,197,0.0438,4500.0
+3_early_adopter_le_90d,0,0.0,4500.0
+4_landmark_eligible,4299,0.9553,4500.0

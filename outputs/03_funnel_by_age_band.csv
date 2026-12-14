@@ -1,0 +1,5 @@
+owner_age_band,accounts,first_credit_30d_rate,breadth_2plus_90d_rate,avg_active_months_4_12
+25_34,838,1.0,0.9463,9.21
+35_49,1218,1.0,0.9475,9.2
+50_plus,1458,1.0,0.9671,9.18
+under_25,982,1.0,0.8595,9.22

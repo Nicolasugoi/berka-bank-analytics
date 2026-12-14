@@ -1,0 +1,5 @@
+bucket_order,time_to_loan_bucket,loans,finished_ok_a,finished_unpaid_b,running_ok_c,running_in_debt_d,finished_loans,bad_rate_finished,trouble_bd_share_all_loans,ci_bad_rate_low,ci_bad_rate_high,trouble_bd_loans,ci_bd_low,ci_bd_high,small_cell_flag
+1,0_90d,0,0,0,0,0,0,,,,,0,,,True
+2,91_365d,300,102,19,163,16,121,0.157,0.1167,0.1029,0.2323,35,0.0851,0.1579,False
+3,1_2y,382,101,12,240,29,113,0.1062,0.1073,0.0618,0.1765,41,0.0801,0.1424,False
+4,over_2y,0,0,0,0,0,0,,,,,0,,,True

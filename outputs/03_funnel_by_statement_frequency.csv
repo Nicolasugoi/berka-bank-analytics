@@ -1,0 +1,4 @@
+statement_frequency,accounts,first_credit_30d_rate,breadth_2plus_90d_rate,avg_active_months_4_12
+monthly,4163,1.0,0.9373,9.19
+weekly,240,1.0,0.8958,9.27
+after_transaction,93,1.0,0.9032,9.31

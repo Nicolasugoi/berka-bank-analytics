@@ -1,0 +1,5 @@
+horizon_order,horizon,landmark_accounts,neg_balance_over_10pct,sanction_interest_accounts,excluded_accounts,excluded_share,ci_excluded_low,ci_excluded_high
+1,0_90d,4299,1,2,2,0.0005,0.0001,0.0017
+2,0_180d,4299,11,18,18,0.0042,0.0027,0.0066
+3,0_365d,4299,7,86,86,0.02,0.0162,0.0246
+4,full_observed_window,4299,32,262,263,0.0612,0.0544,0.0687
