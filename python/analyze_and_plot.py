@@ -1,21 +1,24 @@
 """Phases 2-6 analysis, CSV exports, Wilson 95% CIs, sensitivity checks, and charts.
 
-Supports optional --from-raw flag to rebuild berka.duckdb cleanly from data/raw/
-via sql/00_staging_duckdb.sql and sql/01_data_quality_checks.sql (with DQ gate
-assertions) before executing sql/02 through sql/05, exporting all Phase 2-4 CSVs,
-Phase 5 A/B sample-size scenarios (outputs/p5_ab_sample_size.csv), Phase 6
-star-schema Power BI tables (outputs/pbi_*.csv), and generating charts 01-06
-in report/charts/*.png.
+Rebuilds berka.duckdb cleanly from data/raw/ by default via sql/00_staging_duckdb.sql
+and sql/01_data_quality_checks.sql (with DQ gate assertions) before executing
+sql/02 through sql/05, exporting all Phase 2-4 CSVs, Phase 5 A/B sample-size
+scenarios (outputs/p5_ab_sample_size.csv), Phase 6 star-schema Power BI tables
+(outputs/pbi_*.csv), and generating charts 01-06 in report/charts/*.png. Pass
+--reuse-db to skip rebuilding berka.duckdb when iterating on downstream queries.
 
-Does NOT use statsmodels or fit logistic regression (intentionally skipped per
-Gate 2 user decision).
+Hard-coded assertions act as a regression gate for the published PKDD'99 Berka
+dataset counts and key denominators. Does NOT use statsmodels or fit logistic
+regression (intentionally skipped per Gate 2 user decision).
 """
 
 from __future__ import annotations
 
 import argparse
 import math
+import os
 from pathlib import Path
+import sys
 import duckdb
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
@@ -42,7 +45,7 @@ SUB_TEXT = "#4B5563"
 
 
 def wilson_ci(k: int | float, n: int | float, alpha: float = 0.05) -> tuple[float, float]:
-    """Return exact Wilson score (low, high) interval using scipy.stats.binomtest."""
+    """Return Wilson score (low, high) interval using scipy.stats.binomtest."""
     n_int = int(n)
     k_int = int(k)
     if n_int <= 0:
@@ -87,11 +90,51 @@ def run_sql_file_statements(
     return select_dfs
 
 
-def save_csv(df: pd.DataFrame, filename: str) -> Path:
+FLOAT_PROTECTED_SUBSTRINGS = (
+    "rate",
+    "share",
+    "avg_",
+    "ci_",
+    "lift",
+    "amount",
+    "balance",
+    "salary",
+    "payment",
+    "arrivals",
+    "months",
+    "alpha",
+    "power",
+    "mde_",
+    "p25_",
+    "median_",
+    "p75_",
+    "headline_",
+    "sens_",
+)
+
+
+def normalize_integer_count_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Cast DuckDB HUGEINT/sum floats representing whole-number counts to integer dtypes."""
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_float_dtype(out[col]):
+            if any(tok in col for tok in FLOAT_PROTECTED_SUBSTRINGS):
+                continue
+            non_null = out[col].dropna()
+            if len(non_null) > 0 and ((non_null % 1) == 0).all():
+                if out[col].isna().any():
+                    out[col] = out[col].round().astype("Int64")
+                else:
+                    out[col] = out[col].round().astype("int64")
+    return out
+
+
+def save_csv(df: pd.DataFrame, filename: str) -> pd.DataFrame:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUT_DIR / filename
-    df.to_csv(out_path, index=False, encoding="utf-8")
-    return out_path
+    cleaned = normalize_integer_count_columns(df)
+    cleaned.to_csv(out_path, index=False, encoding="utf-8")
+    return cleaned
 
 
 def export_phase2(con: duckdb.DuckDBPyConnection) -> dict[str, pd.DataFrame]:
@@ -166,10 +209,96 @@ def export_phase2(con: duckdb.DuckDBPyConnection) -> dict[str, pd.DataFrame]:
         "03_service_transition_matrix.csv",
     ]
     for name, df in zip(names_03, res_03):
-        save_csv(df, name)
-        tables[name] = df
+        tables[name] = save_csv(df, name)
 
     return tables
+
+
+def export_sipo_onboarding_timing(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Export SIPO (bill_payment) onboarding timing across dim_account, funnel_base, and landmark90 segments."""
+    sipo_sql = """
+    WITH first_sipo AS (
+        SELECT
+            account_id,
+            MIN(days_since_opening) AS first_sipo_day
+        FROM fct_trans
+        WHERE service_group = 'bill_payment'
+          AND days_since_opening >= 0
+        GROUP BY 1
+    ),
+    sipo_orders AS (
+        SELECT DISTINCT account_id
+        FROM stg_order
+        WHERE order_purpose = 'bill_payment'
+    ),
+    seg AS (
+        SELECT
+            lm.account_id,
+            CASE
+                WHEN lm.negative_balance_share_90d > 0.10 OR lm.has_sanction_interest_90d = 1
+                    THEN 'landmark90_D_distressed_exclude_from_credit'
+                WHEN lm.breadth_90d >= 3 AND lm.credit_months_90d >= 3
+                    THEN 'landmark90_A_broad_and_regular_inflow'
+                WHEN lm.has_bill_payment_90d = 1 OR lm.has_insurance_90d = 1
+                    THEN 'landmark90_B_recurring_bill_payer'
+                WHEN lm.breadth_90d <= 1
+                    THEN 'landmark90_C_single_service'
+                ELSE 'landmark90_E_other'
+            END AS seg_name
+        FROM landmark90 lm
+    ),
+    populations AS (
+        SELECT 1 AS group_order, 'all_accounts' AS population_group, account_id FROM dim_account
+        UNION ALL
+        SELECT 2, 'funnel_eligible_365d', account_id FROM funnel_base
+        UNION ALL
+        SELECT
+            CASE seg_name
+                WHEN 'landmark90_A_broad_and_regular_inflow' THEN 3
+                WHEN 'landmark90_B_recurring_bill_payer' THEN 4
+                WHEN 'landmark90_C_single_service' THEN 5
+                WHEN 'landmark90_D_distressed_exclude_from_credit' THEN 6
+                ELSE 7
+            END,
+            seg_name,
+            account_id
+        FROM seg
+    )
+    SELECT
+        p.group_order,
+        p.population_group,
+        COUNT(*) AS accounts,
+        SUM(CASE WHEN s.first_sipo_day BETWEEN 0 AND 90 THEN 1 ELSE 0 END) AS sipo_0_90d_accounts,
+        ROUND(AVG(CASE WHEN s.first_sipo_day BETWEEN 0 AND 90 THEN 1.0 ELSE 0.0 END), 4)
+            AS sipo_0_90d_rate,
+        SUM(CASE WHEN s.first_sipo_day BETWEEN 91 AND 365 THEN 1 ELSE 0 END)
+            AS sipo_91_365d_new_accounts,
+        ROUND(AVG(CASE WHEN s.first_sipo_day BETWEEN 91 AND 365 THEN 1.0 ELSE 0.0 END), 4)
+            AS sipo_91_365d_new_rate,
+        SUM(CASE WHEN s.first_sipo_day IS NOT NULL THEN 1 ELSE 0 END) AS sipo_ever_trans_accounts,
+        ROUND(AVG(CASE WHEN s.first_sipo_day IS NOT NULL THEN 1.0 ELSE 0.0 END), 4)
+            AS sipo_ever_trans_rate,
+        QUANTILE_CONT(s.first_sipo_day, 0.25) AS p25_first_sipo_day,
+        QUANTILE_CONT(s.first_sipo_day, 0.50) AS median_first_sipo_day,
+        QUANTILE_CONT(s.first_sipo_day, 0.75) AS p75_first_sipo_day,
+        COUNT(o.account_id) AS cross_sectional_sipo_order_accounts,
+        ROUND(COUNT(o.account_id) * 1.0 / COUNT(*), 4) AS cross_sectional_sipo_order_rate
+    FROM populations p
+    LEFT JOIN first_sipo s ON s.account_id = p.account_id
+    LEFT JOIN sipo_orders o ON o.account_id = p.account_id
+    GROUP BY 1, 2
+    ORDER BY 1;
+    """
+    df_sipo = con.execute(sipo_sql).fetchdf()
+    # PKDD'99 regression gate assertions for SIPO timing
+    sipo_idx = df_sipo.set_index("population_group")
+    assert int(sipo_idx.loc["all_accounts", "sipo_ever_trans_accounts"]) == 3297
+    assert int(sipo_idx.loc["all_accounts", "cross_sectional_sipo_order_accounts"]) == 3365
+    assert float(sipo_idx.loc["all_accounts", "median_first_sipo_day"]) == 150.0
+    assert int(sipo_idx.loc["landmark90_E_other", "sipo_91_365d_new_accounts"]) == 2575
+    assert int(sipo_idx.loc["landmark90_E_other", "sipo_ever_trans_accounts"]) == 2584
+    assert float(sipo_idx.loc["landmark90_E_other", "median_first_sipo_day"]) == 151.0
+    return save_csv(df_sipo, "03_sipo_onboarding_timing.csv")
 
 
 def export_phase3(con: duckdb.DuckDBPyConnection) -> dict[str, pd.DataFrame]:
@@ -214,12 +343,91 @@ def export_phase3(con: duckdb.DuckDBPyConnection) -> dict[str, pd.DataFrame]:
     save_csv(df_breadth, "04_landmark90_by_breadth.csv")
     tables["04_landmark90_by_breadth.csv"] = df_breadth
 
-    # 3) Segments with Wilson 95% CIs + small_cell_flag
-    df_seg = res_04[2].copy()
+    # 3) Segments with loan/card/overlap/90d/dormancy + Wilson 95% CIs + small_cell_flag
+    seg_detail_sql = """
+    WITH last_cust AS (
+        SELECT account_id, MAX(trans_date) AS last_cust_date
+        FROM fct_trans
+        WHERE is_customer_initiated
+        GROUP BY 1
+    ),
+    segmented AS (
+        SELECT
+            lm.*,
+            CASE
+                WHEN lm.negative_balance_share_90d > 0.10 OR lm.has_sanction_interest_90d = 1
+                    THEN 'D_distressed_exclude_from_credit'
+                WHEN lm.breadth_90d >= 3 AND lm.credit_months_90d >= 3
+                    THEN 'A_broad_and_regular_inflow'
+                WHEN lm.has_bill_payment_90d = 1 OR lm.has_insurance_90d = 1
+                    THEN 'B_recurring_bill_payer'
+                WHEN lm.breadth_90d <= 1
+                    THEN 'C_single_service'
+                ELSE 'E_other'
+            END AS segment,
+            COALESCE((
+                SELECT MAX(CASE WHEN p.product = 'loan'
+                                 AND DATE_DIFF('day', lm.opened_date, p.event_date) BETWEEN 91 AND 180
+                                THEN 1 ELSE 0 END)
+                FROM product_events p
+                WHERE p.account_id = lm.account_id
+            ), 0) AS adopted_loan_90d_post,
+            COALESCE((
+                SELECT MAX(CASE WHEN p.product = 'card'
+                                 AND DATE_DIFF('day', lm.opened_date, p.event_date) BETWEEN 91 AND 180
+                                THEN 1 ELSE 0 END)
+                FROM product_events p
+                WHERE p.account_id = lm.account_id
+            ), 0) AS adopted_card_90d_post,
+            CASE
+                WHEN lc.last_cust_date IS NULL
+                  OR DATE_DIFF('day', lc.last_cust_date, b.data_end) >= 180
+                    THEN 1 ELSE 0
+            END AS is_dormant_180d
+        FROM landmark90 lm
+        CROSS JOIN dataset_bounds b
+        LEFT JOIN last_cust lc ON lc.account_id = lm.account_id
+    )
+    SELECT
+        segment,
+        COUNT(*) AS accounts,
+        ROUND(COUNT(*) * 1.0 / SUM(COUNT(*)) OVER (), 4) AS share_of_landmark,
+        SUM(adopted_any_product) AS adopted_any,
+        ROUND(AVG(adopted_any_product * 1.0), 4) AS adoption_rate_any,
+        ROUND(AVG(adopted_any_product * 1.0)
+              / NULLIF((SELECT AVG(adopted_any_product * 1.0) FROM landmark90), 0), 2)
+            AS lift_vs_base,
+        ROUND(AVG(active_months_4_12_approx), 2) AS avg_active_months_4_12,
+        SUM(adopted_loan) AS adopted_loan,
+        ROUND(AVG(adopted_loan * 1.0), 4) AS adoption_rate_loan,
+        SUM(adopted_card) AS adopted_card,
+        ROUND(AVG(adopted_card * 1.0), 4) AS adoption_rate_card,
+        SUM(CASE WHEN adopted_loan = 1 AND adopted_card = 1 THEN 1 ELSE 0 END) AS adopted_both,
+        SUM(CASE WHEN adopted_loan = 1 AND adopted_card = 0 THEN 1 ELSE 0 END) AS adopted_loan_only,
+        SUM(CASE WHEN adopted_loan = 0 AND adopted_card = 1 THEN 1 ELSE 0 END) AS adopted_card_only,
+        SUM(adopted_loan_90d_post) AS adopted_loan_90d_post,
+        SUM(adopted_card_90d_post) AS adopted_card_90d_post,
+        SUM(is_dormant_180d) AS dormant_180d_accounts,
+        ROUND(AVG(is_dormant_180d * 1.0), 4) AS dormant_180d_rate
+    FROM segmented
+    GROUP BY 1
+    ORDER BY 1;
+    """
+    df_seg = con.execute(seg_detail_sql).fetchdf()
+    # Keep ci_any_low/ci_any_high directly after avg_active_months_4_12 as before, then extras
     df_seg = add_wilson_columns(df_seg, "adopted_any", "accounts", "ci_any")
     df_seg["small_cell_flag"] = df_seg["accounts"] < 30
-    save_csv(df_seg, "04_landmark90_by_segment.csv")
-    tables["04_landmark90_by_segment.csv"] = df_seg
+    seg_idx = df_seg.set_index("segment")
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "accounts"]) == 651
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "adopted_loan"]) == 154
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "adopted_card"]) == 57
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "adopted_both"]) == 16
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "adopted_loan_only"]) == 138
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "adopted_card_only"]) == 41
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "adopted_loan_90d_post"]) == 32
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "adopted_card_90d_post"]) == 0
+    assert int(seg_idx.loc["A_broad_and_regular_inflow", "dormant_180d_accounts"]) == 0
+    tables["04_landmark90_by_segment.csv"] = save_csv(df_seg, "04_landmark90_by_segment.csv")
 
     # 4) Priority score with Wilson 95% CIs + small_cell_flag
     df_score = res_04[3].copy()
@@ -617,19 +825,26 @@ def style_axes(ax: plt.Axes, grid_axis: str = "x") -> None:
     ax.grid(axis=grid_axis, linestyle="--", alpha=0.35, color=GRID_GREY)
 
 
-def plot_01_activation_funnel(df_funnel: pd.DataFrame) -> None:
+def plot_01_activation_funnel(
+    df_funnel: pd.DataFrame,
+    df_time: pd.DataFrame,
+    df_early: pd.DataFrame,
+) -> None:
     """Chart 1: Activation funnel & early breadth milestones."""
     row = df_funnel.iloc[0]
     n_elig = int(row["eligible_accounts"])
     n_never = int(row["never_credited_365d_plus"])
+    n_pay30 = int(row["first_payment_30d"])
+    med_pay_days = int(round(float(df_time.loc[df_time["event"] == "first_payment", "median_days"].iloc[0])))
+    early_90_n = int(df_early.loc[df_early["metric"] == "early_any_le_90d_waterfall_stage3", "accounts"].iloc[0])
 
     stages = [
         ("Eligible accounts\n(non-left-truncated, >=365d obs.)", n_elig, 1.0, NAVY),
         ("First customer credit <= 30d\n(all observed on day 0)", int(row["first_credit_30d"]), float(row["first_credit_30d_rate"]), NAVY),
-        ("First customer payment <= 30d*\n(median 60d; 947 by day 30)", int(row["first_payment_30d"]), float(row["first_payment_30d_rate"]), AMBER),
+        (f"First customer payment <= 30d*\n(median {med_pay_days}d; {n_pay30:,} by day 30)", n_pay30, float(row["first_payment_30d_rate"]), AMBER),
         ("Service breadth >= 2 groups*\n(days 0-90; non-nested)", int(row["breadth_2plus_90d"]), float(row["breadth_2plus_90d_rate"]), TEAL),
         ("Service breadth >= 3 groups\n(days 0-90)", int(row["breadth_3plus_90d"]), float(row["breadth_3plus_90d_rate"]), TEAL),
-        ("Second product: loan or card\n(days 0-365; 0 in days 0-90)", int(row["second_product_365d"]), float(row["second_product_365d_rate"]), SLATE),
+        (f"Second product: loan or card\n(days 0-365; {early_90_n} in days 0-90)", int(row["second_product_365d"]), float(row["second_product_365d_rate"]), SLATE),
     ]
 
     fig, ax = plt.subplots(figsize=(10.0, 5.2), dpi=200)
@@ -802,8 +1017,11 @@ def plot_02_cohort_active_rate(
 
     n_min = int(df_pooled["eligible_accounts"].min())
     n_max = int(df_pooled["eligible_accounts"].max())
+    pooled_min_pct = float(df_pooled["active_rate"].min()) * 100.0
+    pooled_max_pct = float(df_pooled["active_rate"].max()) * 100.0
+    yr_min_pct = float(yr_agg["active_rate"].min()) * 100.0
     fig.suptitle(
-        "Cohort Monthly Active Rate (M0-M12): Pooled 99.1%-100.0% (Cohort-Years >=98.7%)",
+        f"Cohort Monthly Active Rate (M0-M12): Pooled {pooled_min_pct:.1f}%-{pooled_max_pct:.1f}% (Cohort-Years >={yr_min_pct:.1f}%)",
         x=0.04,
         y=0.96,
         ha="left",
@@ -925,6 +1143,11 @@ def plot_03_breadth_vs_engagement(
     ax2.legend(loc="upper left", frameon=False, fontsize=8.5)
 
     n_tot = int(merged["accounts"].sum())
+    min_m = float(merged["avg_active_months_4_12"].min())
+    max_m = float(merged["avg_active_months_4_12"].max())
+    r_b1 = float(merged.loc[merged["breadth_90d_bucket"] == "1", "product_adoption_91_365_rate"].iloc[0]) * 100.0
+    r_b3 = float(merged.loc[merged["breadth_90d_bucket"] == "3_plus", "product_adoption_91_365_rate"].iloc[0]) * 100.0
+    mult_b3 = r_b3 / r_b1
     fig.suptitle(
         "Early Service Breadth (Days 0-90) vs. Engagement, Adoption & Dormancy (Associational)",
         x=0.04,
@@ -936,7 +1159,7 @@ def plot_03_breadth_vs_engagement(
     fig.text(
         0.04,
         0.895,
-        f"Non-left-truncated accounts with >=365d observable window (n = {n_tot:,}; breadth = 0 has n = 0). Active months range 8.96-9.27 while adoption rises 4.6x (5.1% -> 23.2%).",
+        f"Non-left-truncated accounts with >=365d observable window (n = {n_tot:,}; breadth = 0 has n = 0). Active months range {min_m:.2f}-{max_m:.2f} while adoption rises {mult_b3:.1f}x ({r_b1:.1f}% -> {r_b3:.1f}%).",
         fontsize=8.8,
         color=SUB_TEXT,
         ha="left",
@@ -957,10 +1180,12 @@ def plot_03_breadth_vs_engagement(
 def plot_04_segment_adoption_ci(
     df_seg: pd.DataFrame,
     df_base: pd.DataFrame,
+    df_waterfall: pd.DataFrame,
 ) -> None:
     """Chart 4: Segment adoption rates with Wilson 95% CIs and small-cell flags."""
     base_rate = float(df_base["adoption_rate_any"].iloc[0]) * 100.0
     n_landmark = int(df_base["landmark_accounts"].iloc[0])
+    early_n = int(df_waterfall.loc[df_waterfall["waterfall_stage"] == "3_early_adopter_le_90d", "accounts"].iloc[0])
 
     seg_labels = {
         "A_broad_and_regular_inflow": "A: Broad (>=3) & regular inflow (>=3m)",
@@ -1059,7 +1284,7 @@ def plot_04_segment_adoption_ci(
     fig.text(
         0.04,
         0.895,
-        f"Denominator: n = {n_landmark:,} landmark-eligible accounts (features 0-90d, outcomes 91-455d; early adopters <=90d: n = 0). Hollow markers flag n < 30.",
+        f"Denominator: n = {n_landmark:,} landmark-eligible accounts (features 0-90d, outcomes 91-455d; early adopters <=90d: n = {early_n}). Hollow markers flag n < 30.",
         fontsize=8.8,
         color=SUB_TEXT,
         ha="left",
@@ -1188,10 +1413,15 @@ def plot_05_priority_score_calibration(
         fontsize=12.5,
         fontweight="bold",
     )
+    small_parts = [
+        f"score {int(r['priority_score'])}: n = {int(r['accounts'])}"
+        for _, r in df_s.loc[df_s["small_cell_flag"]].iterrows()
+    ]
+    small_summary = "; ".join(small_parts)
     fig.text(
         0.05,
         0.90,
-        f"Landmark-eligible accounts (n = {n_landmark:,}). *Hollow amber markers flag small cells (score 0: n = 6; score 4: n = 10). Heuristic score only.",
+        f"Landmark-eligible accounts (n = {n_landmark:,}). *Hollow amber markers flag small cells ({small_summary}). Heuristic score only.",
         fontsize=8.8,
         color=SUB_TEXT,
         ha="left",
@@ -1433,6 +1663,68 @@ def export_phase4(
     save_csv(df_timing, "05_post_loan_distress_timing.csv")
     tables["05_post_loan_distress_timing.csv"] = df_timing
 
+    # 10) Loan status & bad rate across Landmark 90 segments (408 landmark loans)
+    seg_loans_sql = """
+    WITH segmented AS (
+        SELECT
+            lm.account_id,
+            CASE
+                WHEN lm.negative_balance_share_90d > 0.10 OR lm.has_sanction_interest_90d = 1
+                    THEN 'D_distressed_exclude_from_credit'
+                WHEN lm.breadth_90d >= 3 AND lm.credit_months_90d >= 3
+                    THEN 'A_broad_and_regular_inflow'
+                WHEN lm.has_bill_payment_90d = 1 OR lm.has_insurance_90d = 1
+                    THEN 'B_recurring_bill_payer'
+                WHEN lm.breadth_90d <= 1
+                    THEN 'C_single_service'
+                ELSE 'E_other'
+            END AS segment,
+            lm.adopted_loan
+        FROM landmark90 lm
+    )
+    SELECT
+        s.segment,
+        COUNT(*) AS landmark_accounts,
+        SUM(s.adopted_loan) AS adopted_loans,
+        SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status = 'A' THEN 1 ELSE 0 END) AS finished_ok_a,
+        SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status = 'B' THEN 1 ELSE 0 END) AS finished_unpaid_b,
+        SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status = 'C' THEN 1 ELSE 0 END) AS running_ok_c,
+        SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status = 'D' THEN 1 ELSE 0 END) AS running_in_debt_d,
+        SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status IN ('A', 'B') THEN 1 ELSE 0 END)
+            AS finished_loans,
+        ROUND(
+            SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status = 'B' THEN 1.0 ELSE 0.0 END)
+            / NULLIF(SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status IN ('A', 'B') THEN 1 ELSE 0 END), 0),
+            4
+        ) AS bad_rate_finished,
+        SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status IN ('B', 'D') THEN 1 ELSE 0 END)
+            AS trouble_bd_loans,
+        ROUND(
+            SUM(CASE WHEN s.adopted_loan = 1 AND l.loan_status IN ('B', 'D') THEN 1.0 ELSE 0.0 END)
+            / NULLIF(SUM(s.adopted_loan), 0),
+            4
+        ) AS trouble_bd_share
+    FROM segmented s
+    LEFT JOIN stg_loan l ON l.account_id = s.account_id AND s.adopted_loan = 1
+    GROUP BY 1
+    ORDER BY 1;
+    """
+    df_seg_loans = con.execute(seg_loans_sql).fetchdf()
+    df_seg_loans = add_wilson_columns(
+        df_seg_loans, "finished_unpaid_b", "finished_loans", "ci_bad_rate"
+    )
+    df_seg_loans = add_wilson_columns(
+        df_seg_loans, "trouble_bd_loans", "adopted_loans", "ci_bd"
+    )
+    df_seg_loans["small_cell_finished_flag"] = df_seg_loans["finished_loans"] < 30
+    seg_l_idx = df_seg_loans.set_index("segment")
+    assert int(df_seg_loans["adopted_loans"].sum()) == 408
+    assert int(seg_l_idx.loc["A_broad_and_regular_inflow", "adopted_loans"]) == 154
+    assert int(seg_l_idx.loc["A_broad_and_regular_inflow", "finished_loans"]) == 60
+    assert int(seg_l_idx.loc["A_broad_and_regular_inflow", "finished_unpaid_b"]) == 9
+    assert int(seg_l_idx.loc["A_broad_and_regular_inflow", "trouble_bd_loans"]) == 15
+    tables["05_segment_loan_outcomes.csv"] = save_csv(df_seg_loans, "05_segment_loan_outcomes.csv")
+
     return tables
 
 
@@ -1593,7 +1885,7 @@ def plot_06_risk_guardrails(p4: dict[str, pd.DataFrame]) -> None:
     ax2.set_ylim(0, 8.6)
     ax2.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))
     ax2.set_ylabel("Accounts meeting distress rule (%)")
-    ax2.set_xlabel("Observation horizon from opening (n = 4,299)")
+    ax2.set_xlabel(f"Observation horizon from opening (n = {int(df_mh_s['landmark_accounts'].iloc[0]):,})")
     ax2.set_title("B. Multi-Horizon Credit Exclusion Prevalence", loc="left", fontsize=10.2, fontweight="bold")
 
     for bar, (_, r) in zip(bars, df_mh_s.iterrows()):
@@ -1630,8 +1922,11 @@ def plot_06_risk_guardrails(p4: dict[str, pd.DataFrame]) -> None:
         bbox=dict(boxstyle="round,pad=0.4", facecolor="#F8FAFC", edgecolor=LIGHT_GREY, linewidth=0.9),
     )
 
+    total_loans_n = int(df_bad["total_loans"].iloc[0])
+    pre_total_n = int(r_pre["loans"])
+    pre_fin_n = int(r_pre["finished_loans"])
     fig.suptitle(
-        "Credit Risk Guardrails: Finished-Loan Bad Rate (13.2%) & Multi-Horizon Exclusion Sizing",
+        f"Credit Risk Guardrails: Finished-Loan Bad Rate ({overall_rate:.1f}%) & Multi-Horizon Exclusion Sizing",
         x=0.04,
         y=0.96,
         ha="left",
@@ -1641,7 +1936,7 @@ def plot_06_risk_guardrails(p4: dict[str, pd.DataFrame]) -> None:
     fig.text(
         0.04,
         0.895,
-        "Finished loans B/(A+B) = 31/234 (95% CI 9.5%-18.2%; N = 682 total loans). *Hollow amber marker flags small cell (finished n = 8 of 29 distressed loans).",
+        f"Finished loans B/(A+B) = {overall_k}/{overall_n} (95% CI {overall_lo:.1f}%-{overall_hi:.1f}%; N = {total_loans_n:,} total loans). *Hollow amber marker flags small cell (finished n = {pre_fin_n} of {pre_total_n} distressed loans).",
         fontsize=8.6,
         color=SUB_TEXT,
         ha="left",
@@ -1706,13 +2001,29 @@ def export_phase5_ab(
                                 THEN 1 ELSE 0 END)
                 FROM product_events p
                 WHERE p.account_id = lm.account_id
-            ), 0) AS adopted_any_90d_post
+            ), 0) AS adopted_any_90d_post,
+            COALESCE((
+                SELECT MAX(CASE WHEN p.product = 'loan'
+                                 AND DATE_DIFF('day', lm.opened_date, p.event_date) BETWEEN 91 AND 180
+                                THEN 1 ELSE 0 END)
+                FROM product_events p
+                WHERE p.account_id = lm.account_id
+            ), 0) AS adopted_loan_90d_post,
+            COALESCE((
+                SELECT MAX(CASE WHEN p.product = 'card'
+                                 AND DATE_DIFF('day', lm.opened_date, p.event_date) BETWEEN 91 AND 180
+                                THEN 1 ELSE 0 END)
+                FROM product_events p
+                WHERE p.account_id = lm.account_id
+            ), 0) AS adopted_card_90d_post
         FROM landmark90 lm
     )
     SELECT
         segment,
         COUNT(*) AS n_accounts,
         SUM(adopted_any_90d_post) AS k_90d_any,
+        SUM(adopted_loan_90d_post) AS k_90d_loan,
+        SUM(adopted_card_90d_post) AS k_90d_card,
         SUM(adopted_any_product) AS k_365d_any,
         SUM(adopted_card) AS k_365d_card
     FROM seg
@@ -1725,6 +2036,8 @@ def export_phase5_ab(
 
     n_seg_a = int(df_seg_ab.loc["A_broad_and_regular_inflow", "n_accounts"])
     k_seg_a_90 = int(df_seg_ab.loc["A_broad_and_regular_inflow", "k_90d_any"])
+    k_seg_a_90_loan = int(df_seg_ab.loc["A_broad_and_regular_inflow", "k_90d_loan"])
+    k_seg_a_90_card = int(df_seg_ab.loc["A_broad_and_regular_inflow", "k_90d_card"])
     k_seg_a_365 = int(df_seg_ab.loc["A_broad_and_regular_inflow", "k_365d_any"])
     k_seg_a_card = int(df_seg_ab.loc["A_broad_and_regular_inflow", "k_365d_card"])
 
@@ -1736,7 +2049,14 @@ def export_phase5_ab(
     n_seg_e = int(df_seg_ab.loc["E_other", "n_accounts"])
     k_seg_e_365 = int(df_seg_ab.loc["E_other", "k_365d_any"])
 
-    assert (n_seg_a, k_seg_a_90, k_seg_a_365, k_seg_a_card) == (651, 32, 195, 57)
+    assert (n_seg_a, k_seg_a_90, k_seg_a_90_loan, k_seg_a_90_card, k_seg_a_365, k_seg_a_card) == (
+        651,
+        32,
+        32,
+        0,
+        195,
+        57,
+    )
     assert (n_non_d, k_non_d_90, k_non_d_365) == (4297, 79, 617)
     assert (n_seg_e, k_seg_e_365) == (3359, 398)
 
@@ -1744,10 +2064,11 @@ def export_phase5_ab(
     berka_months = 60.0
 
     scenarios_spec = [
-        # 90-day post-landmark scenarios (matching A/B primary metric: days 91-180)
-        ("primary_90d_ab_metric", 90, "Segment A (breadth >= 3, inflow >= 3m)", "Any second product (90d post-landmark)", k_seg_a_90, n_seg_a, 0.03, False, "outputs/04_landmark90_by_segment.csv + landmark90 91-180d"),
-        ("primary_90d_ab_metric", 90, "Segment A (breadth >= 3, inflow >= 3m)", "Any second product (90d post-landmark)", k_seg_a_90, n_seg_a, 0.04, False, "outputs/04_landmark90_by_segment.csv + landmark90 91-180d"),
-        ("primary_90d_ab_metric", 90, "Segment A (breadth >= 3, inflow >= 3m)", "Any second product (90d post-landmark)", k_seg_a_90, n_seg_a, 0.05, True, "outputs/04_landmark90_by_segment.csv + landmark90 91-180d"),
+        # 90-day post-landmark scenarios (matching A/B primary metric: days 91-180; all 32 baseline events are loans)
+        ("primary_90d_ab_metric", 90, "Segment A (breadth >= 3, inflow >= 3m)", "Pre-screened loan adoption (90d post-landmark; 0 cards in d91-180)", k_seg_a_90_loan, n_seg_a, 0.02, True, "outputs/04_landmark90_by_segment.csv"),
+        ("primary_90d_ab_metric", 90, "Segment A (breadth >= 3, inflow >= 3m)", "Pre-screened loan adoption (90d post-landmark; 0 cards in d91-180)", k_seg_a_90_loan, n_seg_a, 0.03, True, "outputs/04_landmark90_by_segment.csv"),
+        ("primary_90d_ab_metric", 90, "Segment A (breadth >= 3, inflow >= 3m)", "Pre-screened loan adoption (90d post-landmark; 0 cards in d91-180)", k_seg_a_90_loan, n_seg_a, 0.04, False, "outputs/04_landmark90_by_segment.csv"),
+        ("upper_bound_90d_ab_metric", 90, "Segment A (breadth >= 3, inflow >= 3m)", "Pre-screened loan adoption (90d post-landmark; optimistic upper bound)", k_seg_a_90_loan, n_seg_a, 0.05, False, "outputs/04_landmark90_by_segment.csv"),
         ("primary_90d_ab_metric", 90, "Non-distressed landmark pool (A+B+C+E)", "Any second product (90d post-landmark)", k_non_d_90, n_non_d, 0.015, False, "outputs/04_landmark90_by_segment.csv + landmark90 91-180d"),
         ("primary_90d_ab_metric", 90, "Non-distressed landmark pool (A+B+C+E)", "Any second product (90d post-landmark)", k_non_d_90, n_non_d, 0.02, False, "outputs/04_landmark90_by_segment.csv + landmark90 91-180d"),
         # 365-day post-landmark reference scenarios (days 91-455)
@@ -1757,7 +2078,7 @@ def export_phase5_ab(
         ("reference_365d_benchmark", 365, "Segment A (breadth >= 3, inflow >= 3m)", "Any second product (365d reference)", k_seg_a_365, n_seg_a, 0.06, False, "outputs/04_landmark90_by_segment.csv"),
         ("reference_365d_benchmark", 365, "Non-distressed landmark pool (A+B+C+E)", "Any second product (365d reference)", k_non_d_365, n_non_d, 0.02, False, "outputs/04_landmark90_by_segment.csv"),
         ("reference_365d_benchmark", 365, "Non-distressed landmark pool (A+B+C+E)", "Any second product (365d reference)", k_non_d_365, n_non_d, 0.03, False, "outputs/04_landmark90_by_segment.csv"),
-        ("reference_365d_benchmark", 365, "Segment A (card-only offer)", "Card adoption only (365d reference)", k_seg_a_card, n_seg_a, 0.03, False, "outputs/04_landmark90_by_segment.csv + landmark90"),
+        ("reference_365d_benchmark", 365, "Segment A (card fallback offer)", "Card adoption only (365d reference)", k_seg_a_card, n_seg_a, 0.03, False, "outputs/04_landmark90_by_segment.csv"),
         ("reference_365d_benchmark", 365, "Segment E (mid-breadth = 2)", "Any second product (365d reference)", k_seg_e_365, n_seg_e, 0.03, False, "outputs/04_landmark90_by_segment.csv"),
     ]
 
@@ -2119,19 +2440,30 @@ def parse_args() -> argparse.Namespace:
         description="Run Berka/PKDD'99 Phases 2-6 SQL exports, Wilson CIs, A/B sizing, PBI CSVs, and charts."
     )
     parser.add_argument(
+        "--reuse-db",
+        action="store_true",
+        help="Reuse existing berka.duckdb instead of rebuilding cleanly from data/raw/ (prints a warning).",
+    )
+    parser.add_argument(
         "--from-raw",
         action="store_true",
-        help="Rebuild berka.duckdb cleanly from data/raw/ via sql/00 and sql/01 before running Phases 2-6.",
+        help="Force clean rebuild of berka.duckdb from data/raw/ (now the default behavior).",
     )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    os.chdir(REPO_ROOT)
     configure_style()
 
-    rebuild = args.from_raw or not DB_PATH.exists()
-    if args.from_raw:
+    rebuild = args.from_raw or not args.reuse_db or not DB_PATH.exists()
+    if not rebuild:
+        print(
+            "WARNING: Reusing existing berka.duckdb (--reuse-db); sql/00 staging was not rebuilt from data/raw/.",
+            file=sys.stderr,
+        )
+    else:
         for db_file in [DB_PATH, Path(f"{DB_PATH}.wal")]:
             if db_file.exists():
                 db_file.unlink()
@@ -2142,13 +2474,18 @@ def main() -> None:
             run_phase01_from_raw(con)
         p2 = export_phase2(con)
         p3 = export_phase3(con)
+        p2["03_sipo_onboarding_timing.csv"] = export_sipo_onboarding_timing(con)
         p4 = export_phase4(con, p3)
         df_ab = export_phase5_ab(con, p3)
         pbi = export_phase6_pbi(con, p2, p3, p4)
     finally:
         con.close()
 
-    plot_01_activation_funnel(p2["03_activation_funnel.csv"])
+    plot_01_activation_funnel(
+        p2["03_activation_funnel.csv"],
+        p2["03_time_to_first_event.csv"],
+        p3["04_early_adopters_summary.csv"],
+    )
     plot_02_cohort_active_rate(
         p2["02_cohort_active_rate_matrix.csv"],
         p2["02_pooled_active_rate.csv"],
@@ -2161,6 +2498,7 @@ def main() -> None:
     plot_04_segment_adoption_ci(
         p3["04_landmark90_by_segment.csv"],
         p3["04_landmark90_base_rates.csv"],
+        p3["04_landmark90_waterfall.csv"],
     )
     plot_05_priority_score_calibration(
         p3["04_landmark90_by_priority_score.csv"],

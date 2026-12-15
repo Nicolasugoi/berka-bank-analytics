@@ -1,0 +1,6 @@
+segment,landmark_accounts,adopted_loans,finished_ok_a,finished_unpaid_b,running_ok_c,running_in_debt_d,finished_loans,bad_rate_finished,trouble_bd_loans,trouble_bd_share,ci_bad_rate_low,ci_bad_rate_high,ci_bd_low,ci_bd_high,small_cell_finished_flag
+A_broad_and_regular_inflow,651,154,51,9,88,6,60,0.15,15,0.0974,0.081,0.2611,0.0599,0.1545,False
+B_recurring_bill_payer,4,1,0,1,0,0,1,1.0,1,1.0,0.2065,1.0,0.2065,1.0,True
+C_single_service,283,15,3,2,9,1,5,0.4,3,0.2,0.1176,0.7693,0.0705,0.4519,True
+D_distressed_exclude_from_credit,2,0,0,0,0,0,0,,0,,,,,,True
+E_other,3359,238,83,15,122,18,98,0.1531,33,0.1387,0.095,0.2373,0.1005,0.1883,False

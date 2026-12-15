@@ -111,6 +111,8 @@ SELECT
          ELSE CAST(breadth_90d AS VARCHAR) END AS breadth_90d_bucket,
     COUNT(*) AS accounts,
     ROUND(AVG(active_months_4_12_approx), 2) AS avg_active_months_4_12,
+    SUM(CASE WHEN days_to_first_product BETWEEN 91 AND 365 THEN 1 ELSE 0 END)
+        AS adopted_91_365_accounts,
     ROUND(AVG(CASE WHEN days_to_first_product BETWEEN 91 AND 365
                    THEN 1.0 ELSE 0 END), 4) AS product_adoption_91_365_rate
 FROM funnel_base

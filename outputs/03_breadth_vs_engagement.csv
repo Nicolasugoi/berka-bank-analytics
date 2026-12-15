@@ -1,4 +1,4 @@
-breadth_90d_bucket,accounts,avg_active_months_4_12,product_adoption_91_365_rate
-1,295,8.96,0.0508
-2,3515,9.2,0.0825
-3_plus,686,9.27,0.2318
+breadth_90d_bucket,accounts,avg_active_months_4_12,adopted_91_365_accounts,product_adoption_91_365_rate
+1,295,8.96,15,0.0508
+2,3515,9.2,290,0.0825
+3_plus,686,9.27,159,0.2318

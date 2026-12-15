@@ -1,5 +1,5 @@
 metric,product,scope,accounts,share_of_total_4500,min_days_since_opening_observed
-early_loan_le_90d,loan,non_left_truncated_and_455d_obs,0.0,0.0,102
-early_card_le_90d,card,non_left_truncated_and_455d_obs,0.0,0.0,203
-early_any_le_90d_waterfall_stage3,any,non_left_truncated_and_455d_obs,0.0,0.0,102
-early_any_le_90d_all_accounts,any,all_4500_incl_truncated_and_censored,0.0,0.0,102
+early_loan_le_90d,loan,non_left_truncated_and_455d_obs,0,0.0,102
+early_card_le_90d,card,non_left_truncated_and_455d_obs,0,0.0,203
+early_any_le_90d_waterfall_stage3,any,non_left_truncated_and_455d_obs,0,0.0,102
+early_any_le_90d_all_accounts,any,all_4500_incl_truncated_and_censored,0,0.0,102
